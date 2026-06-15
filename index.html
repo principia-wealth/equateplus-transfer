@@ -179,8 +179,8 @@ input[type=number]:focus { border-bottom-color: var(--azul); }
       <div class="panel-hdr">Câmbio e posição em ações — campos editáveis</div>
       <div class="inp-grid">
         <div class="inp-cell">
-          <div class="inp-lbl"><strong>Valor em ações</strong>Posição a transferir</div>
-          <div class="inp-row"><span class="inp-bar"></span><input type="number" id="shares_base" value="" placeholder="0" step="1000" min="0"><span class="unt" id="unt_base">EUR</span></div>
+          <div class="inp-lbl"><strong>Valor em ações (BRL)</strong>Posição a transferir em reais</div>
+          <div class="inp-row"><span class="inp-bar"></span><input type="number" id="valor_brl" value="" placeholder="0" step="1000" min="0"><span class="unt">R$</span></div>
         </div>
         <div class="inp-cell">
           <div class="inp-lbl"><strong id="lbl_r1">EUR / USD</strong>Taxa mid-market</div>
@@ -191,7 +191,7 @@ input[type=number]:focus { border-bottom-color: var(--azul); }
           <div class="inp-row"><span class="inp-bar"></span><input type="number" id="usd_brl" value="5.1857" step="0.01"><span class="unt">taxa</span></div>
         </div>
         <div class="inp-cell">
-          <div class="inp-lbl"><strong id="lbl_r_brl">EUR / BRL</strong>Taxa mid-market — apenas B3</div>
+          <div class="inp-lbl"><strong id="lbl_r_brl">EUR / BRL</strong>Taxa mid-market Wise — apenas B3</div>
           <div class="inp-row"><span class="inp-bar"></span><input type="number" id="rate_b2brl" value="5.9800" step="0.01"><span class="unt">taxa</span></div>
         </div>
       </div>
@@ -396,11 +396,11 @@ function setCurrency(c) {
   calc();
 }
 
+// ── LABELS ───────────────────────────────────────────────────────
 function updateLabels() {
   const c = CUR;
   document.getElementById('lbl_r1').textContent     = c + ' / USD';
   document.getElementById('lbl_r_brl').textContent  = c + ' / BRL';
-  document.getElementById('unt_base').textContent   = c;
   document.getElementById('ib_cur_p').textContent   = c;
   document.getElementById('path_br').textContent    = 'Equateplus → Wise (' + c + '→BRL) → B3';
   document.getElementById('path_av').textContent    = 'Equateplus → Wise (' + c + '→USD) → Avenue';
@@ -433,56 +433,72 @@ function negUSD(v)  { return (isFinite(v) && v > 0.005) ? '- ' + fUSD(v) : '—'
 function negBase(v) { return (isFinite(v) && v > 0.005) ? '- ' + fBase(v) : '—'; }
 
 // ── CÁLCULO ───────────────────────────────────────────────────────
+// INPUT: valor_brl = valor em BRL que o cliente tem em ações na Equateplus
+// Lógica:
+//   B3:     BRL → base currency (÷ B2BRL) → deduz taxa fixa Wise → converte BRL (× B2BRL)
+//             → IOF 0,38% → corretagem B3 0,10%
+//   Avenue: BRL → USD (÷ U2BRL) → deduz taxa fixa Wise USD 9 → corretagem Avenue 0,25%
+//   IB:     BRL → base currency (÷ B2BRL) → corretagem IB 0,05% → converte USD (× B2U)
+//
+// Nota: Avenue e IB usam rota via USD (divisão por U2BRL), pois as ações serão
+// enviadas ou chegam em USD. B3 usa EUR/BRL direto (rota Wise específica).
 function calc() {
-  const shares  = g('shares_base');
-  const B2U     = g('rate_b2u');    // base currency → USD
-  const U2BRL   = g('usd_brl');     // USD → BRL
-  const B2BRL   = g('rate_b2brl'); // base currency → BRL direct (mid-market)
-  const hasVal  = shares > 0;
+  const S_brl   = g('valor_brl');  // valor bruto em BRL (input do usuário)
+  const B2U     = g('rate_b2u');   // EUR ou GBP → USD
+  const U2BRL   = g('usd_brl');    // USD → BRL
+  const B2BRL   = g('rate_b2brl');// EUR ou GBP → BRL (Wise mid-market, rota B3)
+  const hasVal  = S_brl > 0 && B2U > 0 && U2BRL > 0 && B2BRL > 0;
 
-  // BRL reference for index base-100
-  const S_brl_br  = shares * B2BRL;       // B3: direct EUR/GBP→BRL
-  const S_brl_via = shares * B2U * U2BRL; // Avenue/IB: via USD
-
-  // ── B3 ──────────────────────────────────────────────────────────
-  // Wise: mid-market B2BRL, deduz taxa fixa em base currency, converte restante
-  const br_fix   = CUR === 'EUR' ? F.br_fix_eur : F.br_fix_gbp;
-  const br_c2_b  = br_fix;                          // taxa fixa em base currency
-  const br_arr_b = shares - br_c2_b;                // base currency que chega convertida
-  const br_arr_brl = br_arr_b * B2BRL;             // convertida mid-market para BRL
-  const br_c3_brl  = br_arr_brl * F.br_iof;        // IOF 0,38% sobre BRL recebido
-  const br_net_brl = br_arr_brl * (1 - F.br_iof);  // BRL após IOF
-  const br_c4_brl  = br_net_brl * F.br_corr;       // corretagem B3
-  const br_aloc    = br_net_brl * (1 - F.br_corr); // valor alocado BRL
-  const br_cost    = hasVal ? S_brl_br - br_aloc : 0;
+  // ── B3 ────────────────────────────────────────────────────────────
+  // Passo 1: converter o valor BRL de volta para base currency (é o quanto sai do Equateplus)
+  const br_shares_b  = hasVal ? S_brl / B2BRL : 0; // base currency de partida
+  // Passo 2: Wise deduz taxa fixa em base currency antes de enviar
+  const br_fix       = CUR === 'EUR' ? F.br_fix_eur : F.br_fix_gbp;
+  const br_c2_b      = br_fix;                              // taxa fixa Wise em base currency
+  const br_arr_b     = br_shares_b - br_c2_b;              // base currency convertida após taxa fixa
+  // Passo 3: converter para BRL à taxa mid-market Wise
+  const br_arr_brl   = br_arr_b * B2BRL;
+  // Passo 4: IOF 0,38% sobre BRL recebido
+  const br_c3_brl    = br_arr_brl * F.br_iof;
+  const br_net_brl   = br_arr_brl * (1 - F.br_iof);
+  // Passo 5: corretagem B3 0,10%
+  const br_c4_brl    = br_net_brl * F.br_corr;
+  const br_aloc      = br_net_brl * (1 - F.br_corr);
+  const br_cost      = hasVal ? S_brl - br_aloc : 0;
 
   S('br_c2', hasVal ? negBRL(br_c2_b * B2BRL) : '—');
   S('br_c3', hasVal ? negBRL(br_c3_brl) : '—');
   S('br_c4', hasVal ? negBRL(br_c4_brl) : '—');
 
-  // ── AVENUE ──────────────────────────────────────────────────────
-  // Wise: mid-market B2U, deduz taxa fixa USD 9 — resultado em USD
-  const av_c2_usd  = F.av_fix_usd;                  // taxa fixa USD 9
-  const av_arr_usd = shares * B2U - av_c2_usd;      // USD chegando na Avenue
-  const av_c3_usd  = av_arr_usd * F.av_corr;        // corretagem Avenue
-  const av_aloc_usd= av_arr_usd * (1 - F.av_corr);  // valor alocado USD
-  const av_aloc_brl= av_aloc_usd * U2BRL;
-  const av_cost    = hasVal ? S_brl_via - av_aloc_brl : 0;
+  // ── AVENUE ────────────────────────────────────────────────────────
+  // Passo 1: converter BRL → USD (divisão por U2BRL = valor que parte do Equateplus em USD)
+  const av_shares_usd = hasVal ? S_brl / U2BRL : 0;
+  // Passo 2: Wise deduz taxa fixa USD 9
+  const av_c2_usd     = F.av_fix_usd;
+  const av_arr_usd    = av_shares_usd - av_c2_usd;
+  // Passo 3: corretagem Avenue 0,25%
+  const av_c3_usd     = av_arr_usd * F.av_corr;
+  const av_aloc_usd   = av_arr_usd * (1 - F.av_corr);
+  const av_aloc_brl   = av_aloc_usd * U2BRL;
+  const av_cost       = hasVal ? S_brl - av_aloc_brl : 0;
 
   S('av_c2', hasVal ? negUSD(av_c2_usd) : '—');
   S('av_c3', hasVal ? negUSD(av_c3_usd) : '—');
 
-  // ── INTERACTIVE BROKERS ─────────────────────────────────────────
-  // Transferência in-kind: sem Wise, sem câmbio na entrada
-  const ib_c2_b    = shares * F.ib_corr;           // corretagem IB em base currency
-  const ib_aloc_b  = shares * (1 - F.ib_corr);     // base currency alocada
-  const ib_aloc_usd= ib_aloc_b * B2U;
-  const ib_aloc_brl= ib_aloc_usd * U2BRL;
-  const ib_cost    = hasVal ? S_brl_via - ib_aloc_brl : 0;
+  // ── INTERACTIVE BROKERS ───────────────────────────────────────────
+  // Passo 1: converter BRL → base currency (÷ B2BRL) = ações que partem do Equateplus
+  const ib_shares_b  = hasVal ? S_brl / B2BRL : 0;
+  // Passo 2: corretagem IB 0,05% em base currency sobre o valor alocado
+  const ib_c2_b      = ib_shares_b * F.ib_corr;
+  const ib_aloc_b    = ib_shares_b * (1 - F.ib_corr);
+  // Passo 3: exibir em USD (via B2U) e BRL equiv. (via B2U × U2BRL)
+  const ib_aloc_usd  = ib_aloc_b * B2U;
+  const ib_aloc_brl  = ib_aloc_usd * U2BRL;
+  const ib_cost      = hasVal ? S_brl - ib_aloc_brl : 0;
 
   S('ib_c2', hasVal ? negBase(ib_c2_b) : '—');
 
-  // ── ÍNDICE BASE-100 ──────────────────────────────────────────────
+  // ── ÍNDICE BASE-100 (baseado em BRL equiv. de cada rota) ──────────
   const allBrl = hasVal ? [br_aloc, av_aloc_brl, ib_aloc_brl] : [0, 0, 0];
   const best   = hasVal ? Math.max(...allBrl) : 1;
 
@@ -490,14 +506,15 @@ function calc() {
     {
       prefix: 'br',
       main:  hasVal ? fBRL(br_aloc, 0) : '—',
-      brl:   '',  // já em BRL
+      brl:   '',  // já em BRL, sem linha adicional
       idx:   hasVal ? 'Base 100: ' + (br_aloc / best * 100).toFixed(1) : '',
       bar:   hasVal ? (br_aloc / best * 100) : 0,
       bd:    hasVal
-        ? 'Taxa fixa Wise: ' + negBRL(br_c2_b * B2BRL)
+        ? 'Posição de partida: ' + fBase(br_shares_b, 0)
+        + ' · Taxa fixa Wise: ' + negBRL(br_c2_b * B2BRL)
         + ' · IOF 0,38%: ' + negBRL(br_c3_brl)
         + ' · Corretagem 0,10%: ' + negBRL(br_c4_brl)
-        + ' · Custo total de entrada: ' + negBRL(br_cost) + ' (' + fPct(br_cost / S_brl_br * 100) + ' do valor)'
+        + ' · Custo total de entrada: ' + negBRL(br_cost) + ' (' + fPct(br_cost / S_brl * 100) + ' do valor)'
         : ''
     },
     {
@@ -507,9 +524,10 @@ function calc() {
       idx:   hasVal ? 'Base 100: ' + (av_aloc_brl / best * 100).toFixed(1) : '',
       bar:   hasVal ? (av_aloc_brl / best * 100) : 0,
       bd:    hasVal
-        ? 'Taxa fixa Wise (USD 9,00): ' + negUSD(av_c2_usd)
+        ? 'Posição de partida: ' + fUSD(av_shares_usd, 0)
+        + ' · Taxa fixa Wise USD 9,00: ' + negUSD(av_c2_usd)
         + ' · Corretagem 0,25%: ' + negUSD(av_c3_usd)
-        + ' · Custo total de entrada: ' + negBRL(av_cost) + ' equiv. (' + fPct(av_cost / S_brl_via * 100) + ' do valor)'
+        + ' · Custo total de entrada: ' + negBRL(av_cost) + ' equiv. (' + fPct(av_cost / S_brl * 100) + ' do valor)'
         : ''
     },
     {
@@ -519,8 +537,9 @@ function calc() {
       idx:   hasVal ? 'Base 100: ' + (ib_aloc_brl / best * 100).toFixed(1) : '',
       bar:   hasVal ? (ib_aloc_brl / best * 100) : 0,
       bd:    hasVal
-        ? 'Corretagem IB 0,05%: ' + negBase(ib_c2_b)
-        + ' · Custo total de entrada: ' + negBRL(ib_cost) + ' equiv. (' + fPct(ib_cost / S_brl_via * 100) + ' do valor)'
+        ? 'Posição de partida: ' + fBase(ib_shares_b, 0)
+        + ' · Corretagem IB 0,05%: ' + negBase(ib_c2_b)
+        + ' · Custo total de entrada: ' + negBRL(ib_cost) + ' equiv. (' + fPct(ib_cost / S_brl * 100) + ' do valor)'
         : ''
     }
   ];
